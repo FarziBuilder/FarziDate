@@ -250,10 +250,11 @@ export default function DatePlannerApp() {
     const cityVariations = SEARCH_VARIATIONS[city.id]?.[vibeId] || [];
     const variation = cityVariations[round % Math.max(cityVariations.length, 1)] || { focus: "best date spots", areas: city.name, extra: "" };
     const exc = excludePlaces.length > 0 ? ` AVOID: ${excludePlaces.join(", ")}.` : "";
+    const monthYear = new Date().toLocaleString("en-US", { month: "long", year: "numeric" });
     const base = {
       sundress: `Search for "${variation.focus} ${variation.areas} ${city.name}" and plan a casual romantic daytime date. ${variation.extra}${exc} Give 4 stops: café/brunch, scenic walk, activity, golden-hour spot. Real ${city.name} places only.`,
       finedine: `Search for "${variation.focus} ${variation.areas} ${city.name}" and plan an elegant date night. ${variation.extra}${exc} Give 4 stops: cocktails, fine dining, scenic drive, nightcap. Real ${city.name} places only.`,
-      event: `Search for "${variation.focus} ${city.name} February 2026" and plan a date around it. ${variation.extra}${exc} Give 4 stops: dinner, main event, post-event hangout, late-night spot. Real current events in ${city.name} only.`,
+      event: `Search for "${variation.focus} ${city.name} ${monthYear}" and plan a date around it. ${variation.extra}${exc} Give 4 stops: dinner, main event, post-event hangout, late-night spot. Real current events in ${city.name} only.`,
     };
     return base[vibeId];
   }, [city]);
@@ -263,8 +264,11 @@ export default function DatePlannerApp() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        model: "claude-sonnet-4-20250514",
-        max_tokens: 3000,
+        model: "claude-sonnet-5-5",
+        // Thinking is on by default on this model and counts toward max_tokens, so leave headroom.
+        max_tokens: 16000,
+        // Low effort keeps the search + reply inside the 60s limit of the /api/search function.
+        output_config: { effort: "low" },
         system: `You are a date planner for ${city.name}, India. After searching, respond with ONLY a JSON object. No preamble, no markdown fences, no explanation. Start with { and end with }.`,
         tools: [{ type: "web_search_20250305", name: "web_search" }],
         messages: [{
