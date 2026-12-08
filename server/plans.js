@@ -335,8 +335,19 @@ export function placeKey(name) {
   return name.split(",")[0].normalize("NFD").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 }
 
+/**
+ * Whether two place keys name the same place: the same key, or one that only adds to the
+ * other ("indiagate" and "indiagatelawns"). Short keys have to match exactly. The app has
+ * the same rule (Stop.samePlace).
+ */
+export function samePlace(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const [short, long] = [...a].length <= [...b].length ? [a, b] : [b, a];
+  return [...short].length >= 6 && long.startsWith(short);
+}
+
 const stopNames = (plans) => plans.flatMap((plan) => plan.stops.map((stop) => stop.name));
-const placeKeys = (plans) => new Set(stopNames(plans).map(placeKey).filter(Boolean));
 
 function isStoredPlan(plan) {
   const text = (value) => typeof value === "string";
@@ -376,10 +387,10 @@ export const DEFAULT_LIMITS = {
   callTimeoutMs: 45_000,
   /** A paused search is not resumed with less time than this left. */
   minResumeMs: 1_000,
-  /** Requests to Anthropic in one run: two at once, then up to two more to replace bad replies. */
-  callsPerRun: 4,
+  /** Requests to Anthropic in one run: two at once, then one more to replace a bad reply. */
+  callsPerRun: 3,
   /** Requests a day that may be charged, for one city and vibe. Two is the normal number. */
-  dailyCalls: 6,
+  dailyCalls: 4,
   /** After a failed or incomplete attempt, do not search again for this long. */
   retryGapMs: 10 * 60_000,
   /** How long the CDN keeps an incomplete or day-old answer before asking again, in seconds. */
@@ -419,7 +430,7 @@ async function searchForPlan({ client, city, vibe, round, exclude, monthYear, ti
   for (let leg = 0; ; leg++) {
     const timeout = timeoutMs();
     if (timeout < limits.minResumeMs) throw new Unusable("out_of_time", "no time left to finish the search");
-    if (!takeCall()) throw new Unusable("out_of_budget", "no requests left for this run");
+    if (!takeCall()) throw new Unusable(leg === 0 ? "out_of_budget" : "paused", "no requests left for this run");
     // No retries inside the SDK: a retry would run past the function's own deadline. The
     // caller decides whether there is time for another search.
     const message = await client.messages.create({ ...body, messages }, { timeout, maxRetries: 0 });
@@ -497,11 +508,12 @@ export function createPlansHandler({ getClient, store, now = Date.now, log = con
     } catch (error) {
       log(`plans: could not read the store (${brief(String(error?.message ?? error))})`);
     }
-    // Whichever was saved last: usually they are the same.
-    const latest = [stored, remembered.get(key)]
-      .filter((entry) => isSound(entry, city, vibe))
-      .reduce((a, b) => (a && a.lastTry >= b.lastTry ? a : b), null);
-    return latest ? structuredClone(latest) : null;
+    // Whichever was saved last: usually they are the same, and then the store's is used.
+    const copies = [{ entry: stored, from: "store" }, { entry: remembered.get(key), from: "memory" }]
+      .filter((copy) => isSound(copy.entry, city, vibe));
+    if (copies.length === 0) return { entry: null, from: null };
+    const latest = copies.reduce((a, b) => (a.entry.lastTry >= b.entry.lastTry ? a : b));
+    return { entry: structuredClone(latest.entry), from: latest.from };
   }
 
   async function write(key, entry) {
@@ -518,7 +530,7 @@ export function createPlansHandler({ getClient, store, now = Date.now, log = con
     const started = now();
     const today = istDay(started);
 
-    let entry = await read(key, city, vibe);
+    let { entry, from } = await read(key, city, vibe);
     if (!entry || entry.day !== today) {
       // A new day. Yesterday's plans stay on hand in case today's cannot be made.
       const older = entry?.plans.length ? { generated: entry.generated, plans: entry.plans } : entry?.older ?? null;
@@ -527,7 +539,7 @@ export function createPlansHandler({ getClient, store, now = Date.now, log = con
 
     const missing = PLANS_PER_SET - entry.plans.length;
     const due = missing > 0 && entry.billed < limits.dailyCalls && started - entry.lastTry >= limits.retryGapMs;
-    if (!due) return { entry, source: "store" };
+    if (!due) return { entry, source: from ?? "store" };
 
     const client = getClient();
     if (!client) {
@@ -585,8 +597,8 @@ export function createPlansHandler({ getClient, store, now = Date.now, log = con
         return;
       }
       if (entry.plans.length >= PLANS_PER_SET) return;
-      const taken = placeKeys(entry.plans);
-      if (plan.stops.some((stop) => taken.has(placeKey(stop.name)))) {
+      const taken = stopNames(entry.plans).map(placeKey);
+      if (plan.stops.some((stop) => taken.some((key) => samePlace(key, placeKey(stop.name))))) {
         entry.lastError = { reason: "repeat", status: null, type: null, message: "the plan repeats a place from the other plan" };
         return;
       }
@@ -613,6 +625,9 @@ export function createPlansHandler({ getClient, store, now = Date.now, log = con
     return { entry, source: "generated" };
   }
 
+  // X-Plans-Source says where the plans in the answer came from: "generated" (made for this
+  // request), "store" (the Runtime Cache), "memory" (this running function's own copy) or
+  // "stand-in" (an earlier day's, because today's could not be made).
   function answer({ entry, source }, city, vibe) {
     const cached = (freshSeconds) => `public, max-age=0, s-maxage=${freshSeconds}, stale-while-revalidate=${STALE_SECONDS[vibe]}, stale-if-error=${STALE_SECONDS[vibe]}`;
     const body = (generated, plans) => ({ v: API_VERSION, city: city.id, vibe, generated, plans });

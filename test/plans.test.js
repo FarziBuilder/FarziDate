@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import Anthropic from "@anthropic-ai/sdk";
 import { CITIES, VIBES, VARIATIONS } from "../server/catalog.js";
 import {
-  createPlansHandler, requestBody, buildPrompt, monthYearIST, planFromMessage, planFlaw, placeKey, ageInDays,
+  createPlansHandler, requestBody, buildPrompt, monthYearIST, planFromMessage, planFlaw, placeKey, samePlace, ageInDays,
   PlanError, MODEL, MAX_TOKENS, EFFORT, WEB_SEARCH_TOOL,
 } from "../server/plans.js";
 
@@ -309,6 +309,19 @@ test("a plan that repeats a place from the other plan is replaced", async () => 
   assert.deepEqual(body.plans.map((p) => p.title), ["Plan A", "Plan C"]);
 });
 
+test("so is one that ends at the same landmark under a longer name", async () => {
+  const first = plan("A");
+  first.stops[3] = { ...first.stops[3], name: "India Gate, Central Delhi" };
+  const second = plan("B");
+  second.stops[3] = { ...second.stops[3], name: "India Gate Lawns, Rajpath" };
+  const site = setup({ respond: (call) => says([first, second, plan("C")][call.n]) });
+  const { body } = await site.get("?city=delhi&vibe=event&v=1");
+
+  assert.equal(site.calls.length, 3);
+  assert.deepEqual(body.plans.map((p) => p.title), ["Plan A", "Plan C"]);
+  assert.ok(site.calls[2].body.messages[0].content.includes("India Gate, Central Delhi"), "the replacement is told to avoid it");
+});
+
 test("a search paused by the search tool is resumed, and the whole turn is read", async () => {
   const paused = [...searched, { type: "text", text: "Let me look for more." }];
   const site = setup({
@@ -335,30 +348,38 @@ test("a search that keeps pausing is given up on", async () => {
       ? () => json(200, message(searched, { stop_reason: "pause_turn" }))
       : says(plan(`P${call.n}`))),
   });
-  const { body } = await site.get();
-  assert.equal(body.plans.length, 2);
+  const { body, headers } = await site.get();
+  assert.equal(body.plans.length, 1);
   assert.equal(site.calls.filter((call) => call.body.messages.length > 1).length, 1); // resumed once, then dropped
+  assert.equal(site.calls.length, 3);
+  assert.equal(site.entry().billed, 3);
+  assert.equal(site.entry().lastError.reason, "paused");
+  assert.match(headers.get("cache-control"), /s-maxage=600,/);
+
+  // Later, the missing plan is searched for with the next variation.
+  site.state.now += 11 * MINUTE;
+  const later = await site.get();
+  assert.equal(later.body.plans.length, 2);
   assert.equal(site.calls.length, 4);
-  assert.equal(site.entry().billed, 4);
 });
 
 test("resuming a paused search comes out of the same allowance as new searches", async () => {
-  // Every search pauses and never finishes: four requests are sent, not six.
+  // Every search pauses and never finishes: three requests are sent, not four.
   const site = setup({ respond: () => () => json(200, message(searched, { stop_reason: "pause_turn" })) });
   const { status, body } = await site.get();
   assert.equal(status, 502);
   assert.equal(body.reason, "paused");
+  assert.equal(site.calls.length, 3);
+  assert.equal(site.entry().billed, 3);
+
+  // The last of the day's four, and no more.
+  site.state.now += 11 * MINUTE;
+  await site.get();
+  assert.equal(site.calls.length, 4);
+  site.state.now += 11 * MINUTE;
+  await site.get();
   assert.equal(site.calls.length, 4);
   assert.equal(site.entry().billed, 4);
-
-  // The rest of the day's six, and no more.
-  site.state.now += 11 * MINUTE;
-  await site.get();
-  assert.equal(site.calls.length, 6);
-  site.state.now += 11 * MINUTE;
-  await site.get();
-  assert.equal(site.calls.length, 6);
-  assert.equal(site.entry().billed, 6);
 });
 
 // ── Running out of luck ──────────────────────────────────────────────────────
@@ -370,14 +391,14 @@ test("with one good plan it serves that one, then fetches the other later", asyn
   const first = await site.get();
   assert.equal(first.status, 200);
   assert.deepEqual(first.body.plans.map((p) => p.title), ["Plan P0"]);
-  assert.equal(site.calls.length, 4); // two together, then two replacements
+  assert.equal(site.calls.length, 3); // two together, then one replacement
   assert.match(first.headers.get("cache-control"), /s-maxage=600,/);
   assert.equal(site.entry().lastError.reason, "unreadable");
 
   // Soon after: nothing is searched again yet.
   site.state.now += 5 * MINUTE;
   const second = await site.get();
-  assert.equal(site.calls.length, 4);
+  assert.equal(site.calls.length, 3);
   assert.deepEqual(second.body, first.body);
   assert.equal(second.headers.get("x-plans-source"), "store");
 
@@ -385,40 +406,50 @@ test("with one good plan it serves that one, then fetches the other later", asyn
   healthy = true;
   site.state.now += 6 * MINUTE;
   const third = await site.get();
-  assert.equal(site.calls.length, 5);
-  assert.deepEqual(third.body.plans.map((p) => p.title), ["Plan P0", "Plan P4"]);
-  assert.ok(site.calls[4].body.messages[0].content.includes(` AVOID: ${names(plan("P0")).join(", ")}.`));
+  assert.equal(site.calls.length, 4);
+  assert.deepEqual(third.body.plans.map((p) => p.title), ["Plan P0", "Plan P3"]);
+  assert.ok(site.calls[3].body.messages[0].content.includes(` AVOID: ${names(plan("P0")).join(", ")}.`));
   assert.match(third.headers.get("cache-control"), /s-maxage=\d{5},/);
   assert.equal(third.body.generated, "2026-12-08");
 });
 
-test("with nothing usable it says so, and stops searching after six tries in a day", async () => {
+test("with nothing usable it says so, and stops searching after four tries in a day", async () => {
   const site = setup({ respond: () => saysText("nothing") });
 
   const first = await site.get();
   assert.equal(first.status, 502);
   assert.equal(first.headers.get("cache-control"), "no-store");
   assert.equal(first.body.reason, "unreadable");
-  assert.equal(site.calls.length, 4);
+  assert.equal(site.calls.length, 3);
 
   await site.get(); // inside the pause after a failure
-  assert.equal(site.calls.length, 4);
+  assert.equal(site.calls.length, 3);
 
   site.state.now += 11 * MINUTE;
   assert.equal((await site.get()).status, 502);
-  assert.equal(site.calls.length, 6);
+  assert.equal(site.calls.length, 4);
 
   for (let hour = 1; hour <= 6; hour++) {
     site.state.now += 60 * MINUTE;
     assert.equal((await site.get()).status, 502);
   }
-  assert.equal(site.calls.length, 6, "no more than six searches in the day");
+  assert.equal(site.calls.length, 4, "no more than four searches in the day");
+  assert.equal(site.entry().billed, 4);
 
   // The next day it may try again.
   site.state.now += DAY;
   site.state.respond = alwaysGood;
   assert.equal((await site.get()).status, 200);
-  assert.equal(site.calls.length, 8);
+  assert.equal(site.calls.length, 6);
+});
+
+test("the day's limit holds across all nine cities and vibes", async () => {
+  const site = setup({ respond: () => saysText("nothing") });
+  for (let round = 0; round < 12; round++) {
+    for (const city of CITIES) for (const vibe of VIBES) await site.get(`?city=${city.id}&vibe=${vibe}&v=1`);
+    site.state.now += 61 * MINUTE;
+  }
+  assert.equal(site.calls.length, 9 * 4);
 });
 
 test("when today's plans cannot be made, yesterday's stand in", async () => {
@@ -554,7 +585,7 @@ test("a store that is down does not stop it answering", async () => {
   // The running function remembers what it made, so the next request costs nothing.
   const again = await handler(new Request(address));
   assert.deepEqual(await again.json(), first);
-  assert.equal(again.headers.get("x-plans-source"), "store");
+  assert.equal(again.headers.get("x-plans-source"), "memory");
   assert.equal(calls.length, 2);
 });
 
@@ -603,7 +634,8 @@ test("the newer of the store's copy and the function's own is used", async () =>
   one.state.now = NOON_IST + 12 * MINUTE;
   const seen = await one.get();
   assert.deepEqual(seen.body, complete.body);
-  assert.equal(one.calls.length, 4, "the first copy does not search again");
+  assert.equal(seen.headers.get("x-plans-source"), "store");
+  assert.equal(one.calls.length, 3, "the first copy does not search again");
 });
 
 test("anything unexpected in the store is ignored", async () => {
@@ -749,6 +781,15 @@ test("recognises the same place written differently", () => {
   assert.equal(placeKey("Smoke House Deli – Indiranagar"), "smokehousedeliindiranagar");
   assert.equal(placeKey("バー Trèsind, BKC"), "ハーtresind", "other scripts keep their letters, without marks");
   assert.equal(placeKey(", Indiranagar"), "");
+
+  const same = (a, b) => samePlace(placeKey(a), placeKey(b));
+  assert.ok(same("Third Wave Coffee, Indiranagar", "THIRD WAVE COFFEE, HSR"));
+  assert.ok(same("India Gate, Central Delhi", "India Gate Lawns, Rajpath"), "a longer name for the same landmark");
+  assert.ok(same("India Gate Lawns, Rajpath", "India Gate, Central Delhi"));
+  assert.ok(!same("Toit, Indiranagar", "Toit Brewpub, Indiranagar"), "short names have to match exactly");
+  assert.ok(!same("Lodhi Garden, Lodhi Road", "Lodi The Garden Restaurant, Lodhi Colony"));
+  assert.ok(!same("Cubbon Park, MG Road", "Lalbagh, Jayanagar"));
+  assert.ok(!same(", Indiranagar", ", Koramangala"), "a name with no place in it matches nothing");
   assert.notEqual(placeKey("Cubbon Park, MG Road"), placeKey("Lalbagh, Jayanagar"));
 });
 
