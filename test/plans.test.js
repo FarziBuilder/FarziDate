@@ -7,10 +7,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import Anthropic from "@anthropic-ai/sdk";
-import { CITIES, VIBES, VARIATIONS } from "../server/catalog.js";
+import { CITIES, VIBES, VARIATIONS, APP_PLAN_TITLES } from "../server/catalog.js";
 import {
-  createPlansHandler, requestBody, buildPrompt, monthYearIST, planFromMessage, planFlaw, placeKey, samePlace, ageInDays,
-  PlanError, MODEL, MAX_TOKENS, EFFORT, WEB_SEARCH_TOOL,
+  createPlansHandler, requestBody, buildPrompt, monthYearIST, planFromMessage, planFlaw, placeKey, samePlace, titleKey, ageInDays,
+  PlanError, MODEL, MAX_TOKENS, EFFORT, WEB_SEARCH_TOOL, RECENT_TITLES,
 } from "../server/plans.js";
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -112,9 +112,19 @@ function setup({ respond, at = NOON_IST, limits, store, hasKey = true } = {}) {
 /** Replies with a different good plan to every request: "P0", "P1", ... */
 const alwaysGood = (call) => says(plan(`P${call.n}`));
 
+/** The titles a request says are taken, in the order it gives them ([] when it has no such line). */
+function titlesTaken(call) {
+  const line = (call.body ?? call).messages[0].content.split("\n").at(-1);
+  const start = "The title must be new. Do not use any of these titles, or a small variation of one: ";
+  if (!line.startsWith(start)) return [];
+  assert.ok(line.endsWith('".'), line);
+  return line.slice(start.length + 1, -2).split('"; "');
+}
+const bundledTitles = APP_PLAN_TITLES.bangalore.sundress;
+
 // ── The request sent to Anthropic ────────────────────────────────────────────
 
-test("the first request of the day makes two searches, each exactly the request the app sends", async () => {
+test("the first request of the day makes two searches: the app's request, plus the titles that are taken", async () => {
   const site = setup({ respond: alwaysGood });
   const result = await site.get();
 
@@ -122,15 +132,44 @@ test("the first request of the day makes two searches, each exactly the request 
   assert.equal(site.calls.length, 2);
   const day = istDay(NOON_IST);
   const monthYear = "December 2026";
-  const expected = [0, 1].map((n) => requestBody({ city: bangalore, vibe: "sundress", round: day * 2 + n, exclude: [], monthYear }));
+  const rounds = [0, 1].map((n) => ({ city: bangalore, vibe: "sundress", round: day * 2 + n, exclude: [], monthYear }));
+  const expected = rounds.map((round) => requestBody({ ...round, avoidTitles: bundledTitles }));
   // The two searches start together, so match them up by what they ask for.
-  const sent = [...site.calls].sort((a, b) => a.body.messages[0].content.localeCompare(b.body.messages[0].content));
-  expected.sort((a, b) => a.messages[0].content.localeCompare(b.messages[0].content));
-  assert.deepEqual(sent.map((call) => call.body), expected);
+  const byContent = (a, b) => a.messages[0].content.localeCompare(b.messages[0].content);
+  const sent = site.calls.map((call) => call.body).sort(byContent);
+  assert.deepEqual(sent, expected.sort(byContent));
   for (const call of site.calls) {
     assert.equal(call.method.toUpperCase(), "POST");
     assert.ok(call.url.endsWith("/v1/messages"), call.url);
   }
+
+  // All it adds to the app's own request is one last line, naming the titles of the plans
+  // bundled with the app.
+  const titleLine = '\nThe title must be new. Do not use any of these titles, or a small variation of one: "Brunch, Blooms & Golden Hour"; "Gardens, Heritage and Golden Hour".';
+  const plain = rounds.map((round) => requestBody(round)).sort(byContent);
+  for (const [i, body] of sent.entries()) {
+    assert.deepEqual({ ...body, messages: null }, { ...plain[i], messages: null });
+    assert.equal(body.messages.length, 1);
+    assert.equal(body.messages[0].content, plain[i].messages[0].content + titleLine);
+  }
+});
+
+test("without titles to avoid, the request ends with the app's reply format", () => {
+  const plain = requestBody({ city: bangalore, vibe: "sundress", round: 0, exclude: [], monthYear: "December 2026" });
+  assert.ok(plain.messages[0].content.endsWith('write each name as "Place, Area" with nothing in brackets.'));
+  assert.deepEqual(requestBody({ city: bangalore, vibe: "sundress", round: 0, exclude: [], monthYear: "December 2026", avoidTitles: ["", "  ", "\n"] }), plain);
+  assert.deepEqual(titlesTaken(plain), []);
+});
+
+test("titles are quoted safely: one line each, no double quotes, not too long", () => {
+  const body = requestBody({
+    city: bangalore, vibe: "sundress", round: 0, exclude: [], monthYear: "December 2026",
+    avoidTitles: ['Say "Yes" to Sunsets', "Two\nLines “Quoted”", `${"long ".repeat(40)}title`, "Café & Canvas"],
+  });
+  const taken = titlesTaken(body);
+  assert.deepEqual([taken[0], taken[1], taken[3]], ["Say 'Yes' to Sunsets", "Two Lines 'Quoted'", "Café & Canvas"]);
+  assert.equal(taken[2], "long ".repeat(16).trim());
+  assert.equal(body.messages[0].content.split("\n").at(-1).split('"').length, 2 * taken.length + 1, "no stray quote marks");
 });
 
 test("the request carries the app's settings and nothing else", () => {
@@ -264,6 +303,178 @@ test("the next day new plans are made, avoiding yesterday's places", async () =>
     assert.ok(call.body.messages[0].content.includes(` AVOID: ${names(...monday.body.plans).join(", ")}.`), call.body.messages[0].content);
   }
   assert.deepEqual(site.entry().older, { generated: "2026-12-08", plans: monday.body.plans });
+});
+
+// ── Titles ───────────────────────────────────────────────────────────────────
+// Left alone, the model comes back to the same few titles ("Brunch, Blooms and Golden
+// Hour" three times in the first six Bangalore plans), which reads as the same plan again.
+
+test("the next day's searches are told which titles are taken: yesterday's, then the app's own", async () => {
+  const site = setup({ respond: alwaysGood });
+  const monday = await site.get();
+  site.state.now += DAY;
+  await site.get();
+
+  const mondayTitles = monday.body.plans.map((p) => p.title);
+  for (const call of site.calls.slice(2)) assert.deepEqual(titlesTaken(call), [...mondayTitles, ...bundledTitles]);
+  assert.deepEqual(site.entry().titles, mondayTitles);
+});
+
+test("a plan with one of yesterday's titles is replaced", async () => {
+  const site = setup({ respond: alwaysGood });
+  await site.get(); // Plan P0 and Plan P1
+  site.state.now += DAY;
+  // The same title, written a little differently.
+  site.state.respond = (call) => says(call.n === 2 ? plan("Q", { title: "plan  p0!" }) : plan(`P${call.n}`));
+  const tuesday = await site.get();
+
+  assert.equal(site.calls.length, 5);
+  assert.deepEqual(tuesday.body.plans.map((p) => p.title), ["Plan P3", "Plan P4"]);
+  assert.equal(titlesTaken(site.calls[4])[0], "Plan P3", "the replacement is told the title of the plan in hand");
+  assert.equal(site.entry().lastError, null);
+  assert.equal(site.entry().billed, 3);
+});
+
+test("two plans made together with the same title: the second is replaced", async () => {
+  const replies = [plan("A", { title: "Brunch & Blooms" }), plan("B", { title: "BRUNCH AND BLOOMS" }), plan("C")];
+  const site = setup({ respond: (call) => says(replies[call.n]) });
+  const { body } = await site.get();
+
+  assert.equal(site.calls.length, 3);
+  assert.deepEqual(body.plans.map((p) => p.title), ["Brunch & Blooms", "Plan C"]);
+  assert.deepEqual(titlesTaken(site.calls[2]), ["Brunch & Blooms", ...bundledTitles]);
+});
+
+test("a plan with the title of one bundled with the app is replaced", async () => {
+  // The app's Bangalore plans include "Brunch, Blooms & Golden Hour".
+  const respond = (call) => says(call.n === 0 ? plan("A", { title: "Brunch, Blooms and Golden Hour" }) : plan(`P${call.n}`));
+  const site = setup({ respond });
+  const { body } = await site.get();
+  assert.equal(site.calls.length, 3);
+  assert.deepEqual(body.plans.map((p) => p.title), ["Plan P1", "Plan P2"]);
+
+  // The app's Mumbai plans have other titles, so there this one is free.
+  const mumbai = setup({ respond });
+  const elsewhere = await mumbai.get("?city=mumbai&vibe=sundress&v=1");
+  assert.equal(mumbai.calls.length, 2);
+  assert.deepEqual(elsewhere.body.plans.map((p) => p.title), ["Brunch, Blooms and Golden Hour", "Plan P1"]);
+  assert.deepEqual(titlesTaken(mumbai.calls[0]), APP_PLAN_TITLES.mumbai.sundress);
+});
+
+test("titles are remembered for a week of plans, newest first", async () => {
+  const site = setup({ respond: alwaysGood });
+  const days = [];
+  for (let day = 0; day < 9; day++) {
+    days.push((await site.get()).body.plans.map((p) => p.title));
+    site.state.now += DAY;
+  }
+
+  // On the ninth day: the seven days before it, and no further back.
+  const remembered = days.slice(1, 8).reverse().flat();
+  assert.equal(remembered.length, RECENT_TITLES);
+  assert.deepEqual(site.entry().titles, remembered);
+  for (const call of site.calls.slice(-2)) assert.deepEqual(titlesTaken(call), [...remembered, ...bundledTitles]);
+  assert.ok(!remembered.includes(days[0][0]) && !remembered.includes(days[0][1]));
+});
+
+test("a day with no plans does not lose the titles", async () => {
+  const site = setup({ respond: alwaysGood });
+  const monday = (await site.get()).body.plans.map((p) => p.title);
+  site.state.now += DAY;
+  site.state.respond = () => fails(529, "overloaded_error", "Overloaded");
+  await site.get(); // Tuesday: nothing could be made
+  site.state.now += DAY;
+  site.state.respond = alwaysGood;
+  await site.get();
+
+  for (const call of site.calls.slice(-2)) assert.deepEqual(titlesTaken(call), [...monday, ...bundledTitles]);
+});
+
+test("an entry saved before titles were kept still hands on the titles it knows", async () => {
+  const yesterday = istDay(NOON_IST) - 1;
+  const saved = {
+    v: 1, city: "bangalore", vibe: "sundress", day: yesterday, generated: "2026-12-07", plans: [plan("A"), plan("B")],
+    tries: 2, billed: 2, lastTry: NOON_IST - DAY, lastError: null, older: { generated: "2026-12-06", plans: [plan("C"), plan("D")] },
+  };
+  const key = "plans:v1:bangalore:sundress";
+  const site = setup({ respond: alwaysGood, store: new Map([[key, JSON.stringify(saved)]]) });
+  const { body } = await site.get();
+
+  assert.equal(body.plans.length, 2);
+  assert.equal(site.calls.length, 2);
+  for (const call of site.calls) assert.deepEqual(titlesTaken(call), ["Plan A", "Plan B", "Plan C", "Plan D", ...bundledTitles]);
+  assert.deepEqual(site.entry().titles, ["Plan A", "Plan B", "Plan C", "Plan D"]);
+
+  // One saved today with a single plan: the other is searched for, clear of the first one's title.
+  const partial = {
+    ...saved, day: yesterday + 1, generated: "2026-12-08", plans: [plan("A")], tries: 3, billed: 3, lastTry: NOON_IST - 20 * MINUTE,
+    lastError: { reason: "unreadable", status: null, type: null, message: "Parse failed" },
+  };
+  const topUp = setup({ respond: alwaysGood, store: new Map([[key, JSON.stringify(partial)]]) });
+  assert.equal((await topUp.get()).body.plans.length, 2);
+  assert.equal(topUp.calls.length, 1);
+  assert.deepEqual(titlesTaken(topUp.calls[0]), ["Plan A", "Plan C", "Plan D", ...bundledTitles]);
+
+  // And one saved today with both plans is served as it is.
+  const complete = { ...saved, day: yesterday + 1, generated: "2026-12-08", lastTry: NOON_IST - 20 * MINUTE };
+  const served = setup({ respond: alwaysGood, store: new Map([[key, JSON.stringify(complete)]]) });
+  assert.deepEqual((await served.get()).body.plans, [plan("A"), plan("B")]);
+  assert.equal(served.calls.length, 0);
+});
+
+test("a damaged list of titles is put up with: no plans are made again because of it", async () => {
+  const today = istDay(NOON_IST);
+  const key = "plans:v1:bangalore:sundress";
+  const entry = {
+    v: 1, city: "bangalore", vibe: "sundress", day: today, generated: "2026-12-08", plans: [plan("A"), plan("B")],
+    tries: 2, billed: 2, lastTry: NOON_IST - 60 * MINUTE, lastError: null, older: null,
+  };
+  for (const titles of ["oops", 7, { 0: "Plan Z" }, [7, null, "Plan Z", { title: "x" }]]) {
+    const site = setup({ respond: alwaysGood, store: new Map([[key, JSON.stringify({ ...entry, titles })]]) });
+    assert.deepEqual((await site.get()).body.plans, [plan("A"), plan("B")], JSON.stringify(titles));
+    assert.equal(site.calls.length, 0, JSON.stringify(titles));
+  }
+
+  // The next day, whatever in it is a title is still used.
+  const old = { ...entry, day: today - 1, generated: "2026-12-07", lastTry: NOON_IST - DAY, titles: [7, null, "Plan Z", { title: "x" }] };
+  const site = setup({ respond: alwaysGood, store: new Map([[key, JSON.stringify(old)]]) });
+  await site.get();
+  for (const call of site.calls) assert.deepEqual(titlesTaken(call), ["Plan A", "Plan B", "Plan Z", ...bundledTitles]);
+  assert.deepEqual(site.entry().titles, ["Plan A", "Plan B", "Plan Z"]);
+});
+
+test("a title with no letters in it is never counted as a repeat", async () => {
+  const site = setup({ respond: (call) => says(plan(`P${call.n}`, { title: "❤️ ✨" })) });
+  const { body } = await site.get();
+  assert.equal(site.calls.length, 2);
+  assert.equal(body.plans.length, 2);
+});
+
+test("a title the model will not let go of costs four searches in a day, and no more", async () => {
+  const site = setup({ respond: (call) => says(plan(`P${call.n}`, { title: "Golden Hour" })) });
+  const first = await site.get();
+
+  assert.deepEqual(first.body.plans.map((p) => p.title), ["Golden Hour"]);
+  assert.equal(site.calls.length, 3);
+  assert.equal(site.entry().lastError.reason, "repeat");
+  assert.match(first.headers.get("cache-control"), /s-maxage=600,/);
+  for (let hour = 1; hour <= 6; hour++) {
+    site.state.now += 60 * MINUTE;
+    assert.equal((await site.get()).body.plans.length, 1);
+  }
+  assert.equal(site.calls.length, 4);
+  assert.equal(site.entry().billed, 4);
+});
+
+test("the app's bundled titles are listed for every city and vibe", () => {
+  for (const city of CITIES) {
+    for (const vibe of VIBES) {
+      const titles = APP_PLAN_TITLES[city.id]?.[vibe];
+      assert.ok(Array.isArray(titles) && titles.length > 0, `${city.id}/${vibe}`);
+      for (const title of titles) assert.ok(titleKey(title), `${city.id}/${vibe}: ${title}`);
+    }
+  }
+  assert.deepEqual(Object.keys(APP_PLAN_TITLES), CITIES.map((city) => city.id));
 });
 
 // ── Replies that cannot be used ──────────────────────────────────────────────
@@ -616,6 +827,7 @@ test("a store that loses its entries does not cause the same plans to be made tw
   assert.equal(calls.length, 6);
   assert.notDeepEqual(tomorrow.plans, first.plans);
   assert.ok(calls[5].messages[0].content.includes(` AVOID: ${names(...first.plans).join(", ")}.`));
+  assert.deepEqual(titlesTaken(calls[5]), [...first.plans.map((p) => p.title), ...bundledTitles], "and yesterday's titles");
 });
 
 test("the newer of the store's copy and the function's own is used", async () => {
@@ -791,6 +1003,15 @@ test("recognises the same place written differently", () => {
   assert.ok(!same("Cubbon Park, MG Road", "Lalbagh, Jayanagar"));
   assert.ok(!same(", Indiranagar", ", Koramangala"), "a name with no place in it matches nothing");
   assert.notEqual(placeKey("Cubbon Park, MG Road"), placeKey("Lalbagh, Jayanagar"));
+});
+
+test("recognises the same title written differently", () => {
+  assert.equal(titleKey("Brunch, Blooms & Golden Hour"), "brunchbloomsandgoldenhour");
+  assert.equal(titleKey("brunch blooms AND golden hour!"), titleKey("Brunch, Blooms & Golden Hour"));
+  assert.equal(titleKey("Café Crawl"), titleKey("CAFE CRAWL"));
+  assert.equal(titleKey("Rock&Roll Night"), titleKey("Rock and Roll Night"));
+  assert.notEqual(titleKey("Old Bangalore Love Stroll"), titleKey("Old Bangalore Stroll"));
+  assert.equal(titleKey("❤️ ✨"), "");
 });
 
 test("counts a plan's age in days the way the app does", () => {

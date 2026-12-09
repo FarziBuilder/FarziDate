@@ -11,6 +11,28 @@ export const CITIES = [
 
 export const VIBES = ["sundress", "finedine", "event"];
 
+// The titles of the plans bundled with the iPhone app (ios/FarziDate/PreloadedPlans.json).
+// The website gives its own plans other titles, so that a phone does not show the same
+// title twice. After regenerating the bundled plans, add their titles here and leave the
+// old ones in (phones keep old builds). ios/Tools/check_parity.sh says when one is missing.
+export const APP_PLAN_TITLES = {
+  bangalore: {
+    sundress: ["Brunch, Blooms & Golden Hour", "Gardens, Heritage and Golden Hour"],
+    finedine: ["Skyline Spirits and Spice", "Silk, Sake and Midnight Jazz"],
+    event: ["Laughs and Lights in Indiranagar", "Farewell Under Whitefield Stage Lights"],
+  },
+  mumbai: {
+    sundress: ["Bandra Sea Breeze & Sunsets", "Kala Ghoda to Gateway Golden Hour"],
+    finedine: ["Skyline Sparkle: Worli to Lower Parel", "Harbour Lights and Old Bombay"],
+    event: ["Laughs, Lyrics and Lower Parel", "Kala Ghoda to Carols Evening"],
+  },
+  delhi: {
+    sundress: ["Tombs, Murals and Golden Light", "Lakeside Books and Golden Ruins"],
+    finedine: ["Mughal Nights: Terraces and Tandoor", "Lutyens Lights and Lodhi Luxe"],
+    event: ["Ghazals, Candlelight and Jazz Nights", "Biennale Evenings: Art, Lodhi and Stars"],
+  },
+};
+
 export const VARIATIONS = {
   bangalore: {
     sundress: [

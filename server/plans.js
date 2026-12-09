@@ -2,12 +2,13 @@
 //
 // The app shows the first couple of plans for a city and vibe without making the person
 // wait for a live search. This endpoint makes those plans (two per city and vibe, each a
-// real reply to the same request the app sends for a live search) and keeps them for the
+// real reply to the request the app sends for a live search, with one line added: the
+// titles already used, so that a new plan gets a title of its own) and keeps them for the
 // day, so that however many people open the app, each city and vibe is searched at most
 // a few times a day:
 //
-//   1. Vercel's CDN keeps the whole reply until midnight in India and afterwards serves
-//      the old one while it fetches a new one (the Cache-Control header below).
+//   1. Vercel's CDN keeps the whole reply until midnight in India, and afterwards may
+//      serve the old one while it fetches a new one (the Cache-Control header below).
 //   2. Behind that, the plans are kept in Vercel's Runtime Cache, keyed by the day. The
 //      CDN keeps a copy per region and per deployment; this is what stops each of those
 //      copies from costing a search of its own. Each running copy of the function also
@@ -17,12 +18,13 @@
 // store and the clock as arguments (api/plans.js supplies the real ones, test/ the fakes).
 
 import Anthropic from "@anthropic-ai/sdk";
-import { CITIES, VIBES, VARIATIONS } from "./catalog.js";
+import { CITIES, VIBES, VARIATIONS, APP_PLAN_TITLES } from "./catalog.js";
 
 // ── The request ──────────────────────────────────────────────────────────────
 // Keep these in step with Config.swift and PlannerAPI.swift in ios/FarziDate: the plans
 // must be what the app's own search would have returned. ios/Tools/check_parity.sh
-// compares the two for every city, vibe and search variation.
+// compares the two for every city, vibe and search variation. The one thing the website
+// adds is the last line of the message, about titles (titleRule below).
 
 export const MODEL = "claude-sonnet-5-5";
 /** Thinking is on by default on this model and counts toward the limit, so leave headroom. */
@@ -61,8 +63,27 @@ export function systemPrompt(city) {
   return `You are a date planner for ${city.name}, India. After searching, respond with ONLY a JSON object. No preamble, no markdown fences, no explanation. Start with { and end with }.`;
 }
 
+/** A title longer than this is cut short when it is quoted in a request. */
+const TITLE_MAX = 80;
+
+/** A title as it is quoted in a request: on one line, without double quotes, not too long. */
+function quotable(title) {
+  const plain = title.replace(/[\u0000-\u001F\u007F]+/g, " ").replace(/["“”„‟«»]/g, "'").trim();
+  return [...plain].slice(0, TITLE_MAX).join("").trim();
+}
+
+/**
+ * The line that asks for a title nobody has seen yet. The app's own searches do not have
+ * it; the website adds it with the titles of its recent plans and of the plans bundled with
+ * the app, because the model otherwise comes back to the same few titles.
+ */
+function titleRule(titles) {
+  const quoted = titles.map(quotable).filter(Boolean).map((title) => `"${title}"`);
+  return quoted.length ? `\nThe title must be new. Do not use any of these titles, or a small variation of one: ${quoted.join("; ")}.` : "";
+}
+
 /** The reply format the app asks for: the web page's fields, with word limits for a phone. */
-export function userMessage(prompt, city) {
+export function userMessage(prompt, city, avoidTitles = []) {
   return `${prompt}
 
 Reply with ONLY this JSON (no other text):
@@ -76,17 +97,18 @@ Reply with ONLY this JSON (no other text):
   "what_to_wear": "style tip, at most 6 words",
   "playlist_mood": "spotify search term"
 }
-Exactly 4 stops with real ${city.name} places and specific area names, listed in time order. This is read on a phone: keep every field within its word limit, and write each name as "Place, Area" with nothing in brackets.`;
+Exactly 4 stops with real ${city.name} places and specific area names, listed in time order. This is read on a phone: keep every field within its word limit, and write each name as "Place, Area" with nothing in brackets.${titleRule(avoidTitles)}`;
 }
 
-export function requestBody({ city, vibe, round, exclude = [], monthYear }) {
+/** With no `avoidTitles` this is the app's request, to the letter. */
+export function requestBody({ city, vibe, round, exclude = [], monthYear, avoidTitles = [] }) {
   return {
     model: MODEL,
     max_tokens: MAX_TOKENS,
     output_config: { effort: EFFORT },
     system: systemPrompt(city),
     tools: [{ type: WEB_SEARCH_TOOL, name: "web_search" }],
-    messages: [{ role: "user", content: userMessage(buildPrompt({ city, vibe, round, exclude, monthYear }), city) }],
+    messages: [{ role: "user", content: userMessage(buildPrompt({ city, vibe, round, exclude, monthYear }), city, avoidTitles) }],
   };
 }
 
@@ -349,6 +371,35 @@ export function samePlace(a, b) {
 
 const stopNames = (plans) => plans.flatMap((plan) => plan.stops.map((stop) => stop.name));
 
+/**
+ * "Brunch, Blooms & Golden Hour" -> "brunchbloomsandgoldenhour": a title without its
+ * capitals, accents or punctuation, and with "&" read as "and", so that the same title
+ * written two ways is seen to be the same.
+ */
+export function titleKey(title) {
+  return title.normalize("NFD").toLowerCase().replace(/&/g, " and ").replace(/[^\p{L}\p{N}]/gu, "");
+}
+
+/** The titles in a list, each once and in the same order. One with no letters in it is left out. */
+function distinctTitles(titles, limit = Infinity) {
+  const seen = new Set();
+  const distinct = [];
+  for (const title of titles) {
+    if (distinct.length >= limit) break;
+    const key = typeof title === "string" ? titleKey(title) : "";
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    distinct.push(title);
+  }
+  return distinct;
+}
+
+/**
+ * The titles used before an entry's own day, newest first. An entry saved before titles
+ * were kept (or with something else in their place) only knows the previous set's.
+ */
+const earlierTitles = (entry) => (Array.isArray(entry.titles) ? entry.titles : (entry.older?.plans ?? []).map((plan) => plan.title));
+
 function isStoredPlan(plan) {
   const text = (value) => typeof value === "string";
   return isObject(plan) && [plan.title, plan.summary, plan.total_budget, plan.what_to_wear, plan.playlist_mood].every(text)
@@ -376,6 +427,8 @@ export function ageInDays(generated, nowMs) {
 
 export const API_VERSION = 1;
 export const PLANS_PER_SET = 2;
+/** How many titles from earlier days a city and vibe remembers and stays clear of: a week of plans. */
+export const RECENT_TITLES = 14;
 
 export const DEFAULT_LIMITS = {
   /** Answer within this long of the request arriving. Vercel cuts the function off at 60 s. */
@@ -422,8 +475,8 @@ class Unusable extends Error {
 }
 
 /** One live search: the request the app would send, and the plan read from the reply. */
-async function searchForPlan({ client, city, vibe, round, exclude, monthYear, timeoutMs, limits, takeCall, onReply }) {
-  const body = requestBody({ city, vibe, round, exclude, monthYear });
+async function searchForPlan({ client, city, vibe, round, exclude, avoidTitles, monthYear, timeoutMs, limits, takeCall, onReply }) {
+  const body = requestBody({ city, vibe, round, exclude, monthYear, avoidTitles });
   const messages = [...body.messages];
   const content = [];
 
@@ -532,9 +585,11 @@ export function createPlansHandler({ getClient, store, now = Date.now, log = con
 
     let { entry, from } = await read(key, city, vibe);
     if (!entry || entry.day !== today) {
-      // A new day. Yesterday's plans stay on hand in case today's cannot be made.
+      // A new day. Yesterday's plans stay on hand in case today's cannot be made, and the
+      // titles of the last few days so that today's plans are given other ones.
       const older = entry?.plans.length ? { generated: entry.generated, plans: entry.plans } : entry?.older ?? null;
-      entry = { v: API_VERSION, city: city.id, vibe, day: today, generated: null, plans: [], tries: 0, billed: 0, lastTry: 0, lastError: null, older };
+      const titles = entry ? distinctTitles([...entry.plans.map((plan) => plan.title), ...earlierTitles(entry)], RECENT_TITLES) : [];
+      entry = { v: API_VERSION, city: city.id, vibe, day: today, generated: null, plans: [], tries: 0, billed: 0, lastTry: 0, lastError: null, older, titles };
     }
 
     const missing = PLANS_PER_SET - entry.plans.length;
@@ -552,6 +607,9 @@ export function createPlansHandler({ getClient, store, now = Date.now, log = con
     const timeLeft = () => started + limits.deadlineMs - now();
     const usage = { input: 0, output: 0, webSearches: 0 };
     const yesterday = stopNames(entry.older?.plans ?? []);
+    // Titles a new plan may not have: today's so far, the last few days', and the ones on
+    // the plans bundled with the app.
+    const usedTitles = () => distinctTitles([...entry.plans.map((plan) => plan.title), ...earlierTitles(entry), ...(APP_PLAN_TITLES[city.id]?.[vibe] ?? [])]);
     // Every request to Anthropic in this run comes out of this allowance, so the day's
     // ceiling holds even when searches run side by side or are resumed.
     const allowed = Math.min(limits.callsPerRun, limits.dailyCalls - entry.billed);
@@ -567,6 +625,7 @@ export function createPlansHandler({ getClient, store, now = Date.now, log = con
         const plan = await searchForPlan({
           client, city, vibe, round, limits,
           exclude: [...yesterday, ...stopNames(entry.plans)],
+          avoidTitles: usedTitles(),
           monthYear: monthYearIST(now()),
           timeoutMs: () => Math.min(limits.callTimeoutMs, timeLeft() - limits.reserveMs),
           takeCall() {
@@ -600,6 +659,14 @@ export function createPlansHandler({ getClient, store, now = Date.now, log = con
       const taken = stopNames(entry.plans).map(placeKey);
       if (plan.stops.some((stop) => taken.some((key) => samePlace(key, placeKey(stop.name))))) {
         entry.lastError = { reason: "repeat", status: null, type: null, message: "the plan repeats a place from the other plan" };
+        return;
+      }
+      // Two searches that run side by side cannot know each other's title, and the model
+      // does not always do as the request says: a plan that comes back with a title already
+      // used is dropped, and searched for again like any other unusable reply.
+      const title = titleKey(plan.title);
+      if (title && usedTitles().some((used) => titleKey(used) === title)) {
+        entry.lastError = { reason: "repeat", status: null, type: null, message: "the plan has a title that was already used" };
         return;
       }
       entry.plans.push(plan);
